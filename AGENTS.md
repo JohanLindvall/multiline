@@ -33,7 +33,9 @@ version for both local development and CI.
   and literal prefiltering. The root package imports `patterns`; keep that
   dependency one-way.
 - [cri/](cri): CRI parsing and fragment rejoining before stack-trace aggregation.
-  `cri.Next[T]` is compatible with `(*multiline.Aggregator[T]).AddAt`.
+  `cri.Next[T]` is compatible with `(*multiline.Aggregator[T]).AddAt`;
+  `cri.Emitter[T]` also reports truncation, and `cri.New` wraps
+  `cri.NewWithEmitter`.
 - [tests/](tests): log fixtures that specify grouping and format attribution.
 - [examples/](examples): runnable integrations referenced by the documentation.
 - [.github/workflows/ci.yml](.github/workflows/ci.yml): checks and release workflow.

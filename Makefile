@@ -60,7 +60,8 @@ bench:
 #                        under WithMaxLines/WithMaxBytes
 #   MultiKeyConservation interleaved keys, AddAt, FlushBefore and the eviction
 #                        caps, none of which may drop text
-#   RejoinConservation   the CRI stage repackages content without changing it
+#   RejoinConservation   the CRI stage repackages content without changing it,
+#                        and flags exactly the lines WithMaxLines/WithMaxBytes cut
 fuzz:
 	go test -fuzz='^FuzzConservation$$' -fuzztime=$(FUZZTIME) .
 	go test -fuzz='^FuzzCappedConservation$$' -fuzztime=$(FUZZTIME) .

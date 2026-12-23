@@ -15,6 +15,10 @@
 //	logs := cri.New(traces.AddAt)
 //	err := logs.Add(ctx, containerID, rawLine, data)
 //
+// When the stage is bounded by WithMaxLines or WithMaxBytes and the caller
+// needs to know which lines were cut, [NewWithEmitter] delivers each line as an
+// [Entry] with a Truncated flag instead.
+//
 // A caller that has already parsed the line (for example to derive the key)
 // can pass the parse result to [Aggregator.AddParsed] instead; the timestamp
 // is then parsed exactly once per line on the whole path.
@@ -162,11 +166,38 @@ func (matcher) Final(state int) bool { return state == stateFull }
 // mean one source can reach the next stage under two different keys.
 type Next[T any] func(ctx context.Context, key, line string, when time.Time, data T) error
 
+// Entry is one rejoined application line handed to the [Emitter].
+type Entry[T any] struct {
+	// Key is the key the line was added under, suffixed "/stdout" or
+	// "/stderr". A line that is not CRI-formatted keeps the bare key.
+	Key string
+	// Line is the application line with CRI prefixes stripped.
+	Line string
+	// When is the timestamp of the line's first fragment, or zero for a line
+	// that is not CRI-formatted.
+	When time.Time
+	// Data is the value passed to Add for the line's first fragment.
+	Data T
+	// Truncated is set when WithMaxLines or WithMaxBytes dropped or cut
+	// fragments belonging to this line. When a run is flushed without its
+	// closing "F" line, and so handed on fragment by fragment, only the last
+	// fragment that was kept carries the flag: the lost text followed it.
+	//
+	// The caps measure raw lines, so the flag is also set in the rare case
+	// where all they removed was a CRI prefix with no content behind it. An
+	// unset flag always means the text is complete as far as the caps go.
+	Truncated bool
+}
+
+// Emitter receives each rejoined line as an [Entry]. It is the counterpart of
+// [Next] for callers that need to know whether a line was truncated.
+type Emitter[T any] func(ctx context.Context, entry Entry[T]) error
+
 // Aggregator rejoins CRI partial lines. Like multiline.Aggregator it is not
 // safe for concurrent use.
 type Aggregator[T any] struct {
 	inner *multiline.Aggregator[T]
-	next  Next[T]
+	emit  Emitter[T]
 
 	// Cached "<key>/<stream>" strings for the previous key, so the steady
 	// state of tailing one container allocates nothing per line. cached
@@ -177,17 +208,31 @@ type Aggregator[T any] struct {
 	lastStderr string
 }
 
-// New creates a CRI rejoining stage in front of next. The multiline options
-// apply to the fragment buffering, measured on the raw lines: WithMaxLines and
-// WithMaxBytes bound a single fragment run (an over-limit run is passed on
-// silently truncated), WithMaxGroups and WithMaxTotalBytes bound the tracked
-// streams. WithClock is accepted but does nothing here: every buffered
-// fragment carries its own parsed log timestamp, so FlushBefore always
-// compares against those. Two options are not the caller's to choose: WithMatcher is
-// overridden with the CRI fragment matcher, and WithoutText is forced, since
-// rejoin consumes Entry.Texts and never needs the joined form.
+// New creates a CRI rejoining stage in front of next. It is [NewWithEmitter]
+// for a next stage that takes the line's parts as separate arguments, as the
+// AddAt method of a multiline.Aggregator does. [Next] has no way to report
+// truncation, so a run cut by WithMaxLines or WithMaxBytes is passed on without
+// notice; use NewWithEmitter to be told.
 func New[T any](next Next[T], opts ...multiline.Option) *Aggregator[T] {
-	a := &Aggregator[T]{next: next}
+	return NewWithEmitter(func(ctx context.Context, e Entry[T]) error {
+		return next(ctx, e.Key, e.Line, e.When, e.Data)
+	}, opts...)
+}
+
+// NewWithEmitter creates a CRI rejoining stage that hands every rejoined line
+// to emit. The multiline options apply to the fragment buffering, measured on
+// the raw lines: WithMaxLines and WithMaxBytes bound a single fragment run (an
+// over-limit run is cut and flagged [Entry].Truncated), WithMaxGroups and
+// WithMaxTotalBytes bound the tracked streams by flushing runs early, which
+// loses no text and sets no flag. A line that is never buffered is not subject
+// to the caps. WithClock is accepted but does nothing here: every buffered
+// fragment carries its own parsed log timestamp, so FlushBefore always
+// compares against those. Two options are not the caller's to choose:
+// WithMatcher is overridden with the CRI fragment matcher, and WithoutText is
+// forced, since rejoin consumes multiline.Entry.Texts and never needs the
+// joined form.
+func NewWithEmitter[T any](emit Emitter[T], opts ...multiline.Option) *Aggregator[T] {
+	a := &Aggregator[T]{emit: emit}
 	// Copy rather than append in place: append on a variadic parameter writes
 	// into the caller's backing array whenever it has spare capacity, which
 	// would plant this stage's matcher in an option slice the caller still
@@ -222,13 +267,13 @@ func (a *Aggregator[T]) Add(ctx context.Context, key, raw string, data T) error 
 // time. As with [Aggregator.Add], an empty key disables rejoining.
 func (a *Aggregator[T]) AddParsed(ctx context.Context, key, raw string, line Line, ok bool, data T) error {
 	if !ok {
-		return a.next(ctx, key, raw, time.Time{}, data)
+		return a.emit(ctx, Entry[T]{Key: key, Line: raw, Data: data})
 	}
 	if key != "" {
 		key = a.streamKey(key, line.Stream)
 	}
 	if !line.Partial && !a.inner.Pending(key) {
-		return a.next(ctx, key, line.Content, line.Time, data)
+		return a.emit(ctx, Entry[T]{Key: key, Line: line.Content, When: line.Time, Data: data})
 	}
 	return a.inner.AddAt(ctx, key, raw, line.Time, data)
 }
@@ -264,7 +309,7 @@ func (a *Aggregator[T]) streamKey(key, stream string) string {
 // It consumes Entry.Texts, so the fragments are never joined and re-split.
 func (a *Aggregator[T]) rejoin(ctx context.Context, e multiline.Entry[T]) error {
 	if len(e.Texts) == 1 {
-		return a.next(ctx, e.Key, fragmentContent(e, 0), e.When, e.Data)
+		return a.emit(ctx, Entry[T]{Key: e.Key, Line: fragmentContent(e, 0), When: e.When, Data: e.Data, Truncated: e.Truncated})
 	}
 
 	// Size the builder on the content, not on the raw bytes: Builder.String
@@ -282,7 +327,7 @@ func (a *Aggregator[T]) rejoin(ctx context.Context, e multiline.Entry[T]) error 
 	for i := range e.Texts {
 		text.WriteString(fragmentContent(e, i))
 	}
-	return a.next(ctx, e.Key, text.String(), e.When, e.Data)
+	return a.emit(ctx, Entry[T]{Key: e.Key, Line: text.String(), When: e.When, Data: e.Data, Truncated: e.Truncated})
 }
 
 // fragmentContent strips the CRI prefix from e's i'th retained fragment.

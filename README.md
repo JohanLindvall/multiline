@@ -174,6 +174,7 @@ using `patterns.Compile` and `WithMatcher`.
 
 Use `cri.New(traces.AddAt)` to rejoin container-runtime fragments before
 stack-trace matching. Flush and stop the CRI stage before the trace stage.
+Use `cri.NewWithEmitter` to be told which lines the size limits truncated.
 [Read the pipeline guide](docs/usage.md#kubernetes-cri-partial-lines).
 
 ## Known limits

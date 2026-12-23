@@ -246,6 +246,28 @@ l, ok := cri.Parse(raw)
 err := logs.AddParsed(ctx, key, raw, l, ok, data)
 ```
 
+A `Next` stage such as `AddAt` is not told when `WithMaxLines` or
+`WithMaxBytes` cut a line. Use `cri.NewWithEmitter` when you need to know. Its
+callback receives a `cri.Entry` with `Key`, `Line`, `When`, `Data`, and
+`Truncated`:
+
+```go
+logs := cri.NewWithEmitter(func(ctx context.Context, e cri.Entry[int64]) error {
+	if e.Truncated {
+		// The size caps dropped or cut part of this line.
+	}
+	return traces.AddAt(ctx, e.Key, e.Line, e.When, e.Data)
+}, multiline.WithMaxBytes(256<<10))
+```
+
+A run flushed without its closing `F` line arrives fragment by fragment, and
+only the last fragment that was kept is flagged. The caps measure raw lines, so
+a line is also flagged when all it lost was the CRI prefix of an empty
+fragment. Lines that are never buffered are not capped: full lines with no
+fragments pending, lines that are not CRI-formatted, and lines with an empty
+key. `WithMaxGroups` and `WithMaxTotalBytes` can split a run but lose no text,
+so they do not set the flag.
+
 An empty key means "do not buffer" here too, so fragments are passed through
 one by one instead of being rejoined; pass a real key to get rejoining. Lines
 that are not CRI-formatted keep the bare key, unsuffixed, alongside the

@@ -41,6 +41,24 @@ func BenchmarkAddParsedFull(b *testing.B) {
 	}
 }
 
+// BenchmarkAddParsedFullEmitter is BenchmarkAddParsedFull through
+// NewWithEmitter, without the adapter New puts in front of a Next stage.
+func BenchmarkAddParsedFullEmitter(b *testing.B) {
+	a := NewWithEmitter(func(_ context.Context, _ Entry[struct{}]) error { return nil })
+	ctx := context.Background()
+	line := "2024-01-01T10:00:00.000000001Z stdout F GET /healthz 200 in 1.2ms"
+	l, ok := Parse(line)
+	if !ok {
+		b.Fatal("parse failed")
+	}
+	b.ReportAllocs()
+	for range b.N {
+		if err := a.AddParsed(ctx, "container-1", line, l, ok, struct{}{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkAddFragmentsLarge measures rejoining a realistically sized run.
 // BenchmarkAddFragments below uses tiny fragments, which is convenient but not
 // why fragments exist: containerd and CRI-O emit them only because a line
